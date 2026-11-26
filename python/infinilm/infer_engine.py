@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass
 
 import infinicore
+from infinicore.lib import _infinicore
 
 from infinilm.cache import PagedKVCacheConfig
 from infinilm.distributed import DistConfig
@@ -200,6 +201,11 @@ class InferEngine(_infinilm.InferEngine):
         if distributed_config is None:
             distributed_config = DistConfig(1)
         self.distributed_config = distributed_config
+        self._raw_forward_sync_devices = (
+            tuple(distributed_config.tp_device_ids)
+            if device._underlying.type == _infinicore.Device.Type.HYGON
+            else ()
+        )
         if (
             moe_ep_backend != "disabled"
             or moe_ep_size != 1
@@ -545,6 +551,14 @@ class InferEngine(_infinilm.InferEngine):
         top_p=None,
     ):
         try:
+            sync_devices = self._raw_forward_sync_devices
+            if sync_devices:
+                from torch.cuda import synchronize
+
+                # Complete pending Torch writes before the Hygon workers read the inputs.
+                for device_id in sync_devices:
+                    synchronize(device_id)
+
             output = super().forward(
                 self._build_input(
                     input_ids,
@@ -578,6 +592,10 @@ class InferEngine(_infinilm.InferEngine):
                     top_p=top_p,
                 )
             )
+            if sync_devices:
+                # Complete native writes before the caller consumes the output.
+                for device_id in sync_devices:
+                    synchronize(device_id)
             return {
                 "output_ids": infinicore.Tensor(output.output_ids),
                 "logits": infinicore.Tensor(output.logits),
