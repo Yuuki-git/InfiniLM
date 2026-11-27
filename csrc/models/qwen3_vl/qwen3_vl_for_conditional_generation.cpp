@@ -41,6 +41,14 @@ std::shared_ptr<infinilm::config::ModelConfig> make_text_config(
     if (root.contains("condition_encoder_skip_final_norm")) {
         text_json["condition_encoder_skip_final_norm"] = root.at("condition_encoder_skip_final_norm");
     }
+    if (root.contains("condition_encoder_max_position_embeddings")
+        && text_json.contains("max_position_embeddings")) {
+        const size_t cap = root.at("condition_encoder_max_position_embeddings").get<size_t>();
+        const size_t orig = text_json.at("max_position_embeddings").get<size_t>();
+        if (cap > 0 && cap < orig) {
+            text_json["max_position_embeddings"] = cap;
+        }
+    }
     return std::make_shared<infinilm::config::ModelConfig>(std::move(text_json));
 }
 

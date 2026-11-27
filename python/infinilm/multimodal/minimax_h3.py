@@ -199,6 +199,7 @@ class MiniMaxH3ConditionEncoder(Qwen3VLForConditionalGeneration):
                 "condition_encoder_mode": True,
                 "condition_encoder_num_hidden_layers": self.num_hidden_layers,
                 "condition_encoder_skip_final_norm": True,
+                "condition_encoder_max_position_embeddings": int(max_cache_len),
                 "load_only_model_keys": True,
                 "skip_sampling": True,
             },
@@ -442,6 +443,9 @@ class MiniMaxH3TransformerRunner:
         )
         self.rope_freq_dim = int(self.engine.hf_config.get("rope_freq_dim", 16))
         self.rope_theta = float(self.engine.hf_config.get("rope_theta", 10000.0))
+        self._rotary_cache_pos_ref: torch.Tensor | None = None
+        self._rotary_cache_pos_version: int = -1
+        self._rotary_cache_val: tuple[torch.Tensor, torch.Tensor] | None = None
         if load_weights:
             load_model_state_dict_by_file(
                 self.engine,
@@ -464,6 +468,53 @@ class MiniMaxH3TransformerRunner:
         infinicore.sync_device()
         return output
 
+    @staticmethod
+    def _to_torch_pair(
+        first: infinicore.Tensor,
+        second: infinicore.Tensor,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        out_first = torch.empty(
+            tuple(first.shape),
+            dtype=infinicore.utils.to_torch_dtype(first.dtype),
+            device=device,
+        )
+        out_second = torch.empty(
+            tuple(second.shape),
+            dtype=infinicore.utils.to_torch_dtype(second.dtype),
+            device=device,
+        )
+        infinicore.from_torch(out_first).copy_(first)
+        infinicore.from_torch(out_second).copy_(second)
+        infinicore.sync_device()
+        return out_first, out_second
+
+    def _get_rotary_cache(
+        self, position_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        version = getattr(position_ids, "_version", -1)
+        if (
+            self._rotary_cache_pos_ref is position_ids
+            and self._rotary_cache_pos_version == version
+            and self._rotary_cache_val is not None
+        ):
+            return self._rotary_cache_val
+        rotary_cache = minimax_h3_rotary_cache(
+            position_ids,
+            rope_freq_dim=self.rope_freq_dim,
+            rope_theta=self.rope_theta,
+            dtype=infinicore.utils.to_torch_dtype(self.engine.dtype),
+        )
+        arange_pos = torch.arange(
+            position_ids.shape[0],
+            dtype=torch.int64,
+            device=position_ids.device,
+        )
+        self._rotary_cache_pos_ref = position_ids
+        self._rotary_cache_pos_version = version
+        self._rotary_cache_val = (rotary_cache, arange_pos)
+        return rotary_cache, arange_pos
+
     def __call__(
         self,
         inputs: MiniMaxH3TransformerInputs,
@@ -474,17 +525,9 @@ class MiniMaxH3TransformerRunner:
         torch_inputs = {
             field.name: getattr(inputs, field.name) for field in fields(inputs)
         }
-        torch_inputs["rotary_cos_sin_cache"] = minimax_h3_rotary_cache(
-            inputs.position_ids,
-            rope_freq_dim=self.rope_freq_dim,
-            rope_theta=self.rope_theta,
-            dtype=infinicore.utils.to_torch_dtype(self.engine.dtype),
-        )
-        torch_inputs["position_ids"] = torch.arange(
-            inputs.position_ids.shape[0],
-            dtype=torch.int64,
-            device=inputs.position_ids.device,
-        )
+        rotary_cache, arange_pos = self._get_rotary_cache(inputs.position_ids)
+        torch_inputs["rotary_cos_sin_cache"] = rotary_cache
+        torch_inputs["position_ids"] = arange_pos
         native_inputs = {
             name: self._to_infinicore(tensor) for name, tensor in torch_inputs.items()
         }
@@ -493,8 +536,7 @@ class MiniMaxH3TransformerRunner:
         audio = output["hidden_states"]
         if return_torch:
             torch_device = inputs.video_hidden_states.device
-            video = self._to_torch(video, torch_device)
-            audio = self._to_torch(audio, torch_device)
+            video, audio = self._to_torch_pair(video, audio, torch_device)
         return MiniMaxH3TransformerOutput(sample=video, audio_sample=audio)
 
 

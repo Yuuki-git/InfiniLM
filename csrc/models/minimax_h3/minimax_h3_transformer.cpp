@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -29,6 +31,32 @@ namespace infinilm::models::minimax_h3 {
 namespace {
 
 constexpr size_t H3_MODALITY_COUNT = 3;
+
+bool h3_env_enabled(const char *name, bool default_value) {
+    const char *v = std::getenv(name);
+    if (!v) {
+        return default_value;
+    }
+    return std::strcmp(v, "1") == 0;
+}
+
+bool h3_batch_adaln_enabled() {
+    static const bool enabled = [] {
+        const bool baseline_off =
+            !h3_env_enabled("SS5_NT_ATTN", true) && !h3_env_enabled("SS5_NT_ADALN", true);
+        return h3_env_enabled("SS5_H3_BATCH_ADALN", !baseline_off);
+    }();
+    return enabled;
+}
+
+bool h3_gather_before_proj_out_enabled() {
+    static const bool enabled = [] {
+        const bool baseline_off =
+            !h3_env_enabled("SS5_NT_ATTN", true) && !h3_env_enabled("SS5_NT_ADALN", true);
+        return h3_env_enabled("SS5_H3_GATHER_BEFORE_OUT", !baseline_off);
+    }();
+    return enabled;
+}
 
 infinicore::Tensor cast_to(const infinicore::Tensor &input,
                            const infinicore::DataType &dtype) {
@@ -140,52 +168,71 @@ infinicore::Tensor MiniMaxH3Attention::forward(
     key = key->view({batch_size * sequence_length, num_heads_, head_dim_});
     value = value->view({batch_size, sequence_length, num_heads_, head_dim_});
 
-    query = norm_q_->forward(query);
-    key = norm_k_->forward(key);
-    query = query->view({batch_size, sequence_length, num_heads_, head_dim_});
-    key = key->view({batch_size, sequence_length, num_heads_, head_dim_});
-
-    if (rotary_cos_sin_cache.has_value()) {
-        if (!position_ids.has_value()) {
-            throw std::runtime_error(
-                "MiniMaxH3Attention: position_ids are required with a rotary cache");
-        }
-        if (batch_size != 1) {
-            throw std::runtime_error(
-                "MiniMaxH3Attention: packed H3 RoPE currently supports batch size 1");
-        }
+    bool fused_qk_done = false;
+    if (rotary_cos_sin_cache.has_value() && batch_size == 1 && head_dim_ == 128) {
         const auto &cache = rotary_cos_sin_cache.value();
-        const size_t rotary_dim = cache->size(1);
-        if (rotary_dim % (2 * H3_MODALITY_COUNT) != 0 || rotary_dim > head_dim_) {
-            throw std::runtime_error("MiniMaxH3Attention: rotary cache width is "
-                                     "incompatible with three-axis RoPE");
+        if (cache->ndim() == 2 && cache->size(1) == 96) {
+            auto cos = cache->narrow({{1, 0, 48}});
+            auto sin = cache->narrow({{1, 48, 48}});
+            auto [q_rot, k_rot] = infinicore::ss5_nt::qk_norm_rope(
+                query, key, norm_q_->weight(), norm_k_->weight(),
+                cos, sin, static_cast<float>(norm_q_->eps()));
+            if (q_rot && k_rot) {
+                query = q_rot->view({batch_size, sequence_length, num_heads_, head_dim_});
+                key = k_rot->view({batch_size, sequence_length, num_heads_, head_dim_});
+                fused_qk_done = true;
+            }
         }
-        const size_t half_rotary_dim = rotary_dim / 2;
-        const int section = static_cast<int>(rotary_dim / (2 * H3_MODALITY_COUNT));
-        auto cos = cache->narrow({{1, 0, half_rotary_dim}});
-        auto sin = cache->narrow({{1, half_rotary_dim, half_rotary_dim}});
-        auto query_flat = query->squeeze(0)->view({sequence_length, num_heads_ * head_dim_});
-        auto key_flat = key->squeeze(0)->view({sequence_length, num_heads_ * head_dim_});
-        std::tie(query_flat, key_flat) = infinicore::op::mrope(
-            query_flat, key_flat, cos, sin, position_ids.value(),
-            static_cast<int>(head_dim_), static_cast<int>(rotary_dim), section,
-            section, section, false);
-        query = query_flat->view({batch_size, sequence_length, num_heads_, head_dim_});
-        key = key_flat->view({batch_size, sequence_length, num_heads_, head_dim_});
-    } else if (rope != nullptr) {
-        if (!position_ids.has_value()) {
-            throw std::runtime_error(
-                "MiniMaxH3Attention: position_ids are required with RoPE");
+    }
+
+    if (!fused_qk_done) {
+        query = norm_q_->forward(query);
+        key = norm_k_->forward(key);
+        query = query->view({batch_size, sequence_length, num_heads_, head_dim_});
+        key = key->view({batch_size, sequence_length, num_heads_, head_dim_});
+
+        if (rotary_cos_sin_cache.has_value()) {
+            if (!position_ids.has_value()) {
+                throw std::runtime_error(
+                    "MiniMaxH3Attention: position_ids are required with a rotary cache");
+            }
+            if (batch_size != 1) {
+                throw std::runtime_error(
+                    "MiniMaxH3Attention: packed H3 RoPE currently supports batch size 1");
+            }
+            const auto &cache = rotary_cos_sin_cache.value();
+            const size_t rotary_dim = cache->size(1);
+            if (rotary_dim % (2 * H3_MODALITY_COUNT) != 0 || rotary_dim > head_dim_) {
+                throw std::runtime_error("MiniMaxH3Attention: rotary cache width is "
+                                         "incompatible with three-axis RoPE");
+            }
+            const size_t half_rotary_dim = rotary_dim / 2;
+            const int section = static_cast<int>(rotary_dim / (2 * H3_MODALITY_COUNT));
+            auto cos = cache->narrow({{1, 0, half_rotary_dim}});
+            auto sin = cache->narrow({{1, half_rotary_dim, half_rotary_dim}});
+            auto query_flat = query->squeeze(0)->view({sequence_length, num_heads_ * head_dim_});
+            auto key_flat = key->squeeze(0)->view({sequence_length, num_heads_ * head_dim_});
+            std::tie(query_flat, key_flat) = infinicore::op::mrope(
+                query_flat, key_flat, cos, sin, position_ids.value(),
+                static_cast<int>(head_dim_), static_cast<int>(rotary_dim), section,
+                section, section, false);
+            query = query_flat->view({batch_size, sequence_length, num_heads_, head_dim_});
+            key = key_flat->view({batch_size, sequence_length, num_heads_, head_dim_});
+        } else if (rope != nullptr) {
+            if (!position_ids.has_value()) {
+                throw std::runtime_error(
+                    "MiniMaxH3Attention: position_ids are required with RoPE");
+            }
+            if (batch_size != 1) {
+                throw std::runtime_error(
+                    "MiniMaxH3Attention: packed H3 RoPE currently supports batch size 1");
+            }
+            auto query_squeezed = query->squeeze(0);
+            auto key_squeezed = key->squeeze(0);
+            std::tie(query_squeezed, key_squeezed) = rope->forward(query_squeezed, key_squeezed, position_ids.value());
+            query = query_squeezed->unsqueeze(0);
+            key = key_squeezed->unsqueeze(0);
         }
-        if (batch_size != 1) {
-            throw std::runtime_error(
-                "MiniMaxH3Attention: packed H3 RoPE currently supports batch size 1");
-        }
-        auto query_squeezed = query->squeeze(0);
-        auto key_squeezed = key->squeeze(0);
-        std::tie(query_squeezed, key_squeezed) = rope->forward(query_squeezed, key_squeezed, position_ids.value());
-        query = query_squeezed->unsqueeze(0);
-        key = key_squeezed->unsqueeze(0);
     }
     auto output = infinicore::op::mha(query, key, value, std::nullopt, scale_, false);
     output = output->view({batch_size, sequence_length, inner_dim_});
@@ -228,7 +275,10 @@ infinicore::Tensor
 MiniMaxH3MLP::forward(const infinicore::Tensor &hidden_states) const {
     auto hidden_states_mutable = hidden_states;
     auto [up, gate] = gate_up_proj_->forward_split(hidden_states_mutable);
-    auto activated = infinicore::op::swiglu(up, gate);
+    auto activated = infinicore::ss5_nt::swiglu(up, gate);
+    if (!activated) {
+        activated = infinicore::op::swiglu(up, gate);
+    }
     return linear_forward(down_proj_, activated);
 }
 
@@ -300,16 +350,27 @@ MiniMaxH3AdaLNProjection::MiniMaxH3AdaLNProjection(
 }
 
 infinicore::Tensor
+MiniMaxH3AdaLNProjection::forward_local(const infinicore::Tensor &activated_temb) const {
+    return linear_forward(linear_, activated_temb);
+}
+
+infinicore::Tensor
 MiniMaxH3AdaLNProjection::forward(const infinicore::Tensor &temb) const {
     auto activated = infinicore::op::silu(temb);
     activated = cast_to(activated, dtype_);
-    auto local = linear_forward(linear_, activated);
+    auto local = forward_local(activated);
     if (tp_size_ == 1) {
         return local;
     }
 
-    // allgather concatenates dim 0. Transpose the output width to dim 0 so
-    // the original Diffusers projection order is reconstructed exactly.
+    // allgather concatenates dim 0. When temb has 1 row, [1, W] -> [W, 1] is
+    // already contiguous so avoid two rearrange copies.
+    if (local->size(0) == 1) {
+        auto local_col = local->view({local->size(1), 1});
+        auto gathered = infinicore::op::distributed::allgather(
+            local_col, tp_size_, communicator_);
+        return gathered->view({1, gathered->size(0)});
+    }
     auto local_transposed = local->permute({1, 0})->contiguous();
     auto gathered = infinicore::op::distributed::allgather(
         local_transposed, tp_size_, communicator_);
@@ -339,6 +400,40 @@ infinicore::Tensor MiniMaxH3TransformerBlock::forward(
     const std::optional<infinicore::Tensor> &rotary_cos_sin_cache) const {
     auto modulation = adaln_proj_->forward(temb)->view(
         {temb->size(0) * H3_MODALITY_COUNT, 6 * hidden_size_});
+    return forward_with_modulation(
+        hidden_states, modulation, adaln_indices, rope, position_ids, rotary_cos_sin_cache);
+}
+
+infinicore::Tensor MiniMaxH3TransformerBlock::forward_with_modulation(
+    const infinicore::Tensor &hidden_states, const infinicore::Tensor &modulation,
+    const infinicore::Tensor &adaln_indices,
+    const std::shared_ptr<infinicore::nn::RoPE> &rope,
+    const infinicore::Tensor &position_ids,
+    const std::optional<infinicore::Tensor> &rotary_cos_sin_cache) const {
+    auto shift_msa_t = modulation->narrow({{1, 0, hidden_size_}});
+    auto scale_msa_t = modulation->narrow({{1, hidden_size_, hidden_size_}});
+    auto gate_msa_t = modulation->narrow({{1, 2 * hidden_size_, hidden_size_}});
+    auto shift_mlp_t = modulation->narrow({{1, 3 * hidden_size_, hidden_size_}});
+    auto scale_mlp_t = modulation->narrow({{1, 4 * hidden_size_, hidden_size_}});
+    auto gate_mlp_t = modulation->narrow({{1, 5 * hidden_size_, hidden_size_}});
+
+    if (auto mod_in = infinicore::ss5_nt::rmsnorm_indexed_adaln(
+            hidden_states, norm1_->weight(), adaln_indices,
+            scale_msa_t, shift_msa_t, static_cast<float>(norm1_->eps()))) {
+        auto attention_output = attn_->forward(mod_in, rope, position_ids, rotary_cos_sin_cache);
+        auto [after_attn, mlp_in] = infinicore::ss5_nt::gated_residual_rmsnorm_indexed_adaln(
+            hidden_states, attention_output, gate_msa_t, adaln_indices,
+            norm2_->weight(), scale_mlp_t, shift_mlp_t, adaln_indices,
+            static_cast<float>(norm2_->eps()));
+        if (after_attn && mlp_in) {
+            auto mlp_output = ff_->forward(mlp_in);
+            if (auto out = infinicore::ss5_nt::indexed_gated_residual(
+                    after_attn, mlp_output, gate_mlp_t, adaln_indices)) {
+                return out;
+            }
+        }
+    }
+
     auto token_modulation = gather_rows(modulation, adaln_indices)->unsqueeze(0);
     auto shift_msa = token_modulation->narrow({{2, 0, hidden_size_}});
     auto scale_msa = token_modulation->narrow({{2, hidden_size_, hidden_size_}});
@@ -407,11 +502,23 @@ MiniMaxH3OutputNorm::MiniMaxH3OutputNorm(size_t hidden_size,
 }
 
 infinicore::Tensor
+MiniMaxH3OutputNorm::compute_modulation(const infinicore::Tensor &activated_temb) const {
+    return linear_forward(linear_, activated_temb);
+}
+
+infinicore::Tensor
 MiniMaxH3OutputNorm::forward(const infinicore::Tensor &hidden_states,
                              const infinicore::Tensor &temb,
                              const infinicore::Tensor &timestep_indices) const {
     auto activated = cast_to(infinicore::op::silu(temb), dtype_);
-    auto modulation = linear_forward(linear_, activated);
+    auto modulation = compute_modulation(activated);
+    auto shift_t = modulation->narrow({{1, 0, hidden_size_}});
+    auto scale_t = modulation->narrow({{1, hidden_size_, hidden_size_}});
+    if (auto fused = infinicore::ss5_nt::rmsnorm_indexed_adaln(
+            hidden_states, norm_->weight(), timestep_indices,
+            scale_t, shift_t, static_cast<float>(norm_->eps()))) {
+        return fused;
+    }
     auto token_modulation = gather_rows(modulation, timestep_indices)->unsqueeze(0);
     auto shift = token_modulation->narrow({{2, 0, hidden_size_}});
     auto scale = token_modulation->narrow({{2, hidden_size_, hidden_size_}});
@@ -556,18 +663,153 @@ InfinilmModel::Output MiniMaxH3Transformer::forward(const Input &input) const {
     auto adaln_indices = infinicore::op::add(timestep_indices_x3, token_tags);
     auto rope_positions = has_rotary_cache ? position_ids : position_ids->permute({1, 0});
 
-    for (size_t i = 0; i < transformer_blocks_.size(); ++i) {
-        hidden_states = transformer_blocks_[i]->forward(
-            hidden_states, temb, adaln_indices, rope_, rope_positions,
-            input.rotary_cos_sin_cache);
+    const size_t num_layers = transformer_blocks_.size();
+    const size_t temb_rows = temb->size(0);
+    const size_t mod_rows = temb_rows * H3_MODALITY_COUNT;
+
+    // Precompute all 50 layers' AdaLN modulation tables with 1 batched allgather instead of 50!
+    std::vector<infinicore::Tensor> layer_modulations;
+    infinicore::Tensor temb_act;
+    if (num_layers > 0 && h3_batch_adaln_enabled()) {
+        temb_act = cast_to(infinicore::op::silu(temb), dtype_);
+        const auto &first_proj = transformer_blocks_[0]->adaln_proj();
+        const size_t tp_size = first_proj->tp_size();
+        const size_t full_width = H3_MODALITY_COUNT * 6 * hidden_size_;
+        const size_t local_width = full_width / tp_size;
+
+        auto packed_local = infinicore::Tensor::empty(
+            {num_layers * temb_rows, local_width}, dtype_, hidden_states->device());
+        for (size_t i = 0; i < num_layers; ++i) {
+            auto local = transformer_blocks_[i]->adaln_proj()->forward_local(temb_act);
+            packed_local->narrow({{0, i * temb_rows, temb_rows}})->copy_from(local);
+        }
+
+        infinicore::Tensor packed_full;
+        if (tp_size > 1) {
+            auto transposed = packed_local->permute({1, 0})->contiguous();
+            auto gathered = infinicore::op::distributed::allgather(
+                transposed, tp_size, first_proj->communicator());
+            packed_full = gathered->permute({1, 0})->contiguous();
+        } else {
+            packed_full = packed_local;
+        }
+
+        layer_modulations.reserve(num_layers);
+        for (size_t i = 0; i < num_layers; ++i) {
+            layer_modulations.push_back(
+                packed_full->narrow({{0, i * temb_rows, temb_rows}})
+                    ->view({mod_rows, 6 * hidden_size_}));
+        }
     }
 
-    auto normalized = norm_out_->forward(hidden_states, temb, timestep_indices);
-    auto normalized_f32 = cast_to(normalized, infinicore::DataType::F32);
-    auto video_all = linear_forward(proj_out_, normalized_f32)->squeeze(0);
-    auto audio_all = linear_forward(audio_proj_out_, normalized_f32)->squeeze(0);
-    auto video_output = gather_rows(video_all, input.video_indices.value())->unsqueeze(0);
-    auto audio_output = gather_rows(audio_all, input.audio_indices.value())->unsqueeze(0);
+    infinicore::Tensor normalized;
+    bool fused_chain_done = false;
+    if (!layer_modulations.empty()) {
+        auto mod0 = layer_modulations[0];
+        auto shift_msa0 = mod0->narrow({{1, 0, hidden_size_}});
+        auto scale_msa0 = mod0->narrow({{1, hidden_size_, hidden_size_}});
+        auto x_mod = infinicore::ss5_nt::rmsnorm_indexed_adaln(
+            hidden_states, transformer_blocks_[0]->norm1()->weight(), adaln_indices,
+            scale_msa0, shift_msa0, static_cast<float>(transformer_blocks_[0]->norm1()->eps()));
+
+        if (x_mod) {
+            auto out_mod_table = norm_out_->compute_modulation(temb_act);
+            auto out_shift_t = out_mod_table->narrow({{1, 0, hidden_size_}});
+            auto out_scale_t = out_mod_table->narrow({{1, hidden_size_, hidden_size_}});
+
+            bool ok = true;
+            for (size_t i = 0; i < num_layers; ++i) {
+                const auto &blk = transformer_blocks_[i];
+                const auto &mod = layer_modulations[i];
+                auto gate_msa_t = mod->narrow({{1, 2 * hidden_size_, hidden_size_}});
+                auto shift_mlp_t = mod->narrow({{1, 3 * hidden_size_, hidden_size_}});
+                auto scale_mlp_t = mod->narrow({{1, 4 * hidden_size_, hidden_size_}});
+                auto gate_mlp_t = mod->narrow({{1, 5 * hidden_size_, hidden_size_}});
+
+                auto attn_out = blk->attn()->forward(
+                    x_mod, rope_, rope_positions, input.rotary_cos_sin_cache);
+                auto [after_attn, mlp_in] = infinicore::ss5_nt::gated_residual_rmsnorm_indexed_adaln(
+                    hidden_states, attn_out, gate_msa_t, adaln_indices,
+                    blk->norm2()->weight(), scale_mlp_t, shift_mlp_t, adaln_indices,
+                    static_cast<float>(blk->norm2()->eps()));
+                if (!after_attn || !mlp_in) {
+                    ok = false;
+                    break;
+                }
+                auto mlp_out = blk->ff()->forward(mlp_in);
+
+                if (i + 1 < num_layers) {
+                    const auto &next_blk = transformer_blocks_[i + 1];
+                    const auto &next_mod = layer_modulations[i + 1];
+                    auto next_shift_msa = next_mod->narrow({{1, 0, hidden_size_}});
+                    auto next_scale_msa = next_mod->narrow({{1, hidden_size_, hidden_size_}});
+                    auto [next_hidden, next_x_mod] =
+                        infinicore::ss5_nt::gated_residual_rmsnorm_indexed_adaln(
+                            after_attn, mlp_out, gate_mlp_t, adaln_indices,
+                            next_blk->norm1()->weight(), next_scale_msa, next_shift_msa,
+                            adaln_indices, static_cast<float>(next_blk->norm1()->eps()));
+                    if (!next_hidden || !next_x_mod) {
+                        ok = false;
+                        break;
+                    }
+                    hidden_states = next_hidden;
+                    x_mod = next_x_mod;
+                } else {
+                    auto [final_hidden, final_norm] =
+                        infinicore::ss5_nt::gated_residual_rmsnorm_indexed_adaln(
+                            after_attn, mlp_out, gate_mlp_t, adaln_indices,
+                            norm_out_->norm()->weight(), out_scale_t, out_shift_t,
+                            timestep_indices, static_cast<float>(norm_out_->norm()->eps()));
+                    if (!final_hidden || !final_norm) {
+                        ok = false;
+                        break;
+                    }
+                    hidden_states = final_hidden;
+                    normalized = final_norm;
+                    fused_chain_done = true;
+                }
+            }
+            if (!ok) {
+                throw std::runtime_error(
+                    "MiniMaxH3Transformer: fused block chain failed unexpectedly mid-pass");
+            }
+        }
+    }
+
+    if (!fused_chain_done) {
+        for (size_t i = 0; i < num_layers; ++i) {
+            if (!layer_modulations.empty()) {
+                hidden_states = transformer_blocks_[i]->forward_with_modulation(
+                    hidden_states, layer_modulations[i], adaln_indices, rope_,
+                    rope_positions, input.rotary_cos_sin_cache);
+            } else {
+                hidden_states = transformer_blocks_[i]->forward(
+                    hidden_states, temb, adaln_indices, rope_, rope_positions,
+                    input.rotary_cos_sin_cache);
+            }
+        }
+        normalized = norm_out_->forward(hidden_states, temb, timestep_indices);
+    }
+
+    infinicore::Tensor video_output;
+    infinicore::Tensor audio_output;
+    if (h3_gather_before_proj_out_enabled()) {
+        auto norm_2d = normalized->squeeze(0);
+        auto video_norm_f32 = cast_to(
+            gather_rows(norm_2d, input.video_indices.value())->unsqueeze(0),
+            infinicore::DataType::F32);
+        auto audio_norm_f32 = cast_to(
+            gather_rows(norm_2d, input.audio_indices.value())->unsqueeze(0),
+            infinicore::DataType::F32);
+        video_output = linear_forward(proj_out_, video_norm_f32);
+        audio_output = linear_forward(audio_proj_out_, audio_norm_f32);
+    } else {
+        auto normalized_f32 = cast_to(normalized, infinicore::DataType::F32);
+        auto video_all = linear_forward(proj_out_, normalized_f32)->squeeze(0);
+        auto audio_all = linear_forward(audio_proj_out_, normalized_f32)->squeeze(0);
+        video_output = gather_rows(video_all, input.video_indices.value())->unsqueeze(0);
+        audio_output = gather_rows(audio_all, input.audio_indices.value())->unsqueeze(0);
+    }
     return {video_output, audio_output};
 }
 

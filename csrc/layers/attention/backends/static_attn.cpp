@@ -4,6 +4,7 @@
 #include "infinicore/ops.hpp"
 #include "infinicore/ops/per_tensor_dequant_i8.hpp"
 #include "infinicore/ops/per_tensor_quant_i8.hpp"
+#include "infinicore/ss5_ninetoothed.hpp"
 
 namespace infinilm::layers::attention::backends {
 
@@ -65,6 +66,22 @@ infinicore::Tensor StaticAttentionImpl::forward(const AttentionLayer &layer,
                           ->view({batch_size, seq_len, num_heads_ * value_head_dim}); // [bs, seq_len, n_q_head * value_head_dim]
     } else {
         size_t total_seq_len = reinterpret_cast<int32_t *>(total_sequence_lengths.value()->to(infinicore::Device::cpu())->data())[0];
+
+        // Prefill fast & FP32-accurate path via NineToothed Causal FlashAttention.
+        // Eliminates BF16 score-matrix truncation and BF16 causalSoftmaxKernel drift
+        // (major root cause of Qwen3-VL 32B condition encoder outlier divergence).
+        if (infinilm::quantization::KVQuantAlgo::NONE == this->kv_quant_scheme_
+            && batch_size == 1 && total_seq_len == seq_len
+            && head_dim_ == 128 && value_head_dim == 128) {
+            auto nt_out = infinicore::Tensor::empty(
+                {batch_size, seq_len, num_heads_, value_head_dim},
+                q_rope->dtype(), q_rope->device());
+            if (infinicore::ss5_nt::attention(
+                    nt_out, q_rope, k_reshaped, v_reshaped,
+                    /*has_alibi=*/false, scale_, /*is_causal=*/true)) {
+                return nt_out->view({batch_size, seq_len, num_heads_ * value_head_dim});
+            }
+        }
 
         if (infinilm::quantization::KVQuantAlgo::NONE != this->kv_quant_scheme_) {
             infinilm::KVQuantUtils::dequantize(

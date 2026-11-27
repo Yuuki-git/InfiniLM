@@ -1,10 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import glob
 import json
 import os
 import re
 import time
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import infinicore
 import torch
@@ -106,6 +107,7 @@ def load_state_dict(
     dtype=torch.bfloat16,
     preserve_fp32_suffixes: Tuple[str, ...] = (".e_score_correction_bias",),
     preserve_fp32_prefixes: tuple[str, ...] = (),
+    only_keys: Optional[Set[str]] = None,
 ) -> Dict[str, torch.Tensor]:
     """
     Reads a `safetensor` checkpoint file. We load the checkpoint on "cpu" by default.
@@ -128,6 +130,8 @@ def load_state_dict(
             )
 
         for k in f.keys():
+            if only_keys is not None and k not in only_keys:
+                continue
             tensor = f.get_tensor(k)
             # MoE router correction bias is consumed as FP32 by moe_topk_softmax.
             preserve_fp32 = (
@@ -136,8 +140,9 @@ def load_state_dict(
                 or k.endswith(preserve_fp32_suffixes)
             )
             if tensor.is_floating_point() and not preserve_fp32:
-                tensor = tensor.to(device=device, dtype=dtype)
-            else:
+                if tensor.dtype != dtype or str(tensor.device) != str(device):
+                    tensor = tensor.to(device=device, dtype=dtype)
+            elif str(tensor.device) != str(device):
                 tensor = tensor.to(device=device)
             state_dict[k] = tensor
 
@@ -241,6 +246,13 @@ def load_model_state_dict_by_file(
         else ()
     )
 
+    filter_keys_early = (is_pipeline_parallel or load_only_model_keys) and remapper is None
+    early_key_set = (
+        (model_key_set | {"model.embed_tokens.weight"})
+        if filter_keys_early
+        else None
+    )
+
     index_file_path = os.path.join(model_path, "model.safetensors.index.json")
     if os.path.exists(index_file_path):
         # Priority 1: If the index file exists, strictly load exactly what it maps to.
@@ -249,7 +261,12 @@ def load_model_state_dict_by_file(
         with open(index_file_path, "r") as f:
             index_data = json.load(f)
         weight_map = index_data.get("weight_map", {})
-        unique_filenames = set(weight_map.values())
+        if early_key_set is not None:
+            unique_filenames = sorted(
+                {fname for key, fname in weight_map.items() if key in early_key_set}
+            )
+        else:
+            unique_filenames = sorted(set(weight_map.values()))
         file_list = [os.path.join(model_path, fname) for fname in unique_filenames]
     else:
         # Priority 2: If no index file, scan all safetensors files.
@@ -257,54 +274,58 @@ def load_model_state_dict_by_file(
         file_list = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
 
     if len(file_list) > 0:
-        for file_path in tqdm(file_list, desc="Processing files"):
-            tqdm.write(f"Processing: {os.path.basename(file_path)}")
-
-            # --------------------------------------------------------- #
-            #          Load weights from *.safetensors file
-            # --------------------------------------------------------- #
-            model_param = load_state_dict(
-                file_path,
+        def _read_shard(path: str) -> Dict[str, torch.Tensor]:
+            params = load_state_dict(
+                path,
                 device=torch_device,
                 dtype=torch_dtype,
                 preserve_fp32_suffixes=preserve_fp32_suffixes,
                 preserve_fp32_prefixes=preserve_fp32_prefixes,
+                only_keys=early_key_set,
             )
-
-            # Apply model-specific weight remapping
             if remapper is not None:
-                model_param = remapper(model_param, config=model.hf_config)
+                params = remapper(params, config=model.hf_config)
+            return params
 
-            # --------------------------------------------------------- #
-            #         Scale embed_tokens on torch side before converting
-            # --------------------------------------------------------- #
-            if "model.embed_tokens.weight" in model_param:
-                embed_tokens_torch_unscaled = model_param["model.embed_tokens.weight"]
-                if scale_emb != 1.0:
-                    model_param["model.embed_tokens.weight"] = (
-                        embed_tokens_torch_unscaled * float(scale_emb)
-                    )
+        with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+            next_future = prefetch_pool.submit(_read_shard, file_list[0])
+            for idx, file_path in enumerate(tqdm(file_list, desc="Processing files")):
+                tqdm.write(f"Processing: {os.path.basename(file_path)}")
+                model_param = next_future.result()
+                if idx + 1 < len(file_list):
+                    next_future = prefetch_pool.submit(_read_shard, file_list[idx + 1])
 
-            if is_pipeline_parallel or load_only_model_keys:
-                model_param = {
-                    key: tensor
+                # --------------------------------------------------------- #
+                #         Scale embed_tokens on torch side before converting
+                # --------------------------------------------------------- #
+                if "model.embed_tokens.weight" in model_param:
+                    embed_tokens_torch_unscaled = model_param["model.embed_tokens.weight"]
+                    if scale_emb != 1.0:
+                        model_param["model.embed_tokens.weight"] = (
+                            embed_tokens_torch_unscaled * float(scale_emb)
+                        )
+
+                if is_pipeline_parallel or load_only_model_keys:
+                    model_param = {
+                        key: tensor
+                        for key, tensor in model_param.items()
+                        if key in model_key_set
+                    }
+
+                already_loaded_keys.extend(model_param.keys())
+
+                # --------------------------------------------------------- #
+                #         model_param_infini references torch.Tensor
+                # --------------------------------------------------------- #
+                model_param_infini = {
+                    key: infinicore.from_torch(tensor)
                     for key, tensor in model_param.items()
-                    if key in model_key_set
                 }
-
-            already_loaded_keys.extend(model_param.keys())
-
-            # --------------------------------------------------------- #
-            #         model_param_infini references torch.Tensor
-            # --------------------------------------------------------- #
-            model_param_infini = {}
-            for key in model_param.keys():
-                model_param_infini[key] = infinicore.from_torch(model_param[key])
-            model.load_state_dict(model_param_infini, strict=False)
-            infinicore.sync_device()
-            del model_param_infini
-            del model_param
-            gc.collect()
+                model.load_state_dict(model_param_infini, strict=False)
+                infinicore.sync_device()
+                del model_param_infini
+                del model_param
+        gc.collect()
         if not (
             "lm_head.weight" in model_keys
             and "lm_head.weight" not in already_loaded_keys

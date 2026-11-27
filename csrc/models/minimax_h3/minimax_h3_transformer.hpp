@@ -112,6 +112,9 @@ public:
                              const infinicore::Device &device);
 
     infinicore::Tensor forward(const infinicore::Tensor &temb) const;
+    infinicore::Tensor forward_local(const infinicore::Tensor &activated_temb) const;
+    size_t tp_size() const { return tp_size_; }
+    infinicclComm_t communicator() const { return communicator_; }
 
 private:
     infinicore::DataType dtype_;
@@ -138,6 +141,20 @@ public:
                                const std::shared_ptr<infinicore::nn::RoPE> &rope,
                                const infinicore::Tensor &position_ids,
                                const std::optional<infinicore::Tensor> &rotary_cos_sin_cache = std::nullopt) const;
+
+    infinicore::Tensor forward_with_modulation(
+        const infinicore::Tensor &hidden_states,
+        const infinicore::Tensor &modulation,
+        const infinicore::Tensor &adaln_indices,
+        const std::shared_ptr<infinicore::nn::RoPE> &rope,
+        const infinicore::Tensor &position_ids,
+        const std::optional<infinicore::Tensor> &rotary_cos_sin_cache = std::nullopt) const;
+
+    const std::shared_ptr<infinicore::nn::RMSNorm> &norm1() const { return norm1_; }
+    const std::shared_ptr<MiniMaxH3Attention> &attn() const { return attn_; }
+    const std::shared_ptr<infinicore::nn::RMSNorm> &norm2() const { return norm2_; }
+    const std::shared_ptr<MiniMaxH3MLP> &ff() const { return ff_; }
+    const std::shared_ptr<MiniMaxH3AdaLNProjection> &adaln_proj() const { return adaln_proj_; }
 
 private:
     size_t hidden_size_;
@@ -174,6 +191,8 @@ public:
     infinicore::Tensor forward(const infinicore::Tensor &hidden_states,
                                const infinicore::Tensor &temb,
                                const infinicore::Tensor &timestep_indices) const;
+    infinicore::Tensor compute_modulation(const infinicore::Tensor &activated_temb) const;
+    const std::shared_ptr<infinicore::nn::RMSNorm> &norm() const { return norm_; }
 
 private:
     size_t hidden_size_;
