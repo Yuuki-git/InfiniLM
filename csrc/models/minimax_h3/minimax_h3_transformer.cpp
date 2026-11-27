@@ -169,14 +169,16 @@ infinicore::Tensor MiniMaxH3Attention::forward(
     value = value->view({batch_size, sequence_length, num_heads_, head_dim_});
 
     bool fused_qk_done = false;
-    if (rotary_cos_sin_cache.has_value() && batch_size == 1 && head_dim_ == 128) {
+    if (rotary_cos_sin_cache.has_value() && position_ids.has_value()
+        && batch_size == 1 && head_dim_ == 128) {
         const auto &cache = rotary_cos_sin_cache.value();
-        if (cache->ndim() == 2 && cache->size(1) == 96) {
+        const auto &pos = position_ids.value();
+        if (cache->ndim() == 2 && cache->size(1) == 96 && pos->ndim() == 1) {
             auto cos = cache->narrow({{1, 0, 48}});
             auto sin = cache->narrow({{1, 48, 48}});
             auto [q_rot, k_rot] = infinicore::ss5_nt::qk_norm_rope(
                 query, key, norm_q_->weight(), norm_k_->weight(),
-                cos, sin, static_cast<float>(norm_q_->eps()));
+                cos, sin, pos, static_cast<float>(norm_q_->eps()));
             if (q_rot && k_rot) {
                 query = q_rot->view({batch_size, sequence_length, num_heads_, head_dim_});
                 key = k_rot->view({batch_size, sequence_length, num_heads_, head_dim_});
@@ -704,74 +706,97 @@ InfinilmModel::Output MiniMaxH3Transformer::forward(const Input &input) const {
 
     infinicore::Tensor normalized;
     bool fused_chain_done = false;
-    if (!layer_modulations.empty()) {
-        auto mod0 = layer_modulations[0];
-        auto shift_msa0 = mod0->narrow({{1, 0, hidden_size_}});
-        auto scale_msa0 = mod0->narrow({{1, hidden_size_, hidden_size_}});
+    if (num_layers > 0 && infinicore::ss5_nt::fused_norm_enabled()) {
+        auto get_layer_mod = [&](size_t layer_idx) -> infinicore::Tensor {
+            if (!layer_modulations.empty()) {
+                return layer_modulations[layer_idx];
+            }
+            return transformer_blocks_[layer_idx]->adaln_proj()->forward(temb)
+                ->view({mod_rows, 6 * hidden_size_});
+        };
+        auto fused_or_fallback_transition = [&](
+            const infinicore::Tensor &residual,
+            const infinicore::Tensor &branch,
+            const infinicore::Tensor &gate_t,
+            const infinicore::Tensor &gate_idx,
+            const std::shared_ptr<infinicore::nn::RMSNorm> &norm,
+            const infinicore::Tensor &scale_t,
+            const infinicore::Tensor &shift_t,
+            const infinicore::Tensor &norm_idx) -> std::pair<infinicore::Tensor, infinicore::Tensor> {
+            auto [res_out, mod_out] = infinicore::ss5_nt::gated_residual_rmsnorm_indexed_adaln(
+                residual, branch, gate_t, gate_idx,
+                norm->weight(), scale_t, shift_t, norm_idx,
+                static_cast<float>(norm->eps()));
+            if (res_out && mod_out) {
+                return {res_out, mod_out};
+            }
+            auto fallback_res = infinicore::ss5_nt::indexed_gated_residual(
+                residual, branch, gate_t, gate_idx);
+            if (!fallback_res) {
+                fallback_res = apply_gated_residual(
+                    residual, branch, gather_rows(gate_t, gate_idx)->unsqueeze(0));
+            }
+            auto fallback_mod = infinicore::ss5_nt::rmsnorm_indexed_adaln(
+                fallback_res, norm->weight(), norm_idx,
+                scale_t, shift_t, static_cast<float>(norm->eps()));
+            if (!fallback_mod) {
+                auto normed = norm->forward(fallback_res);
+                fallback_mod = apply_adaln(
+                    normed,
+                    gather_rows(scale_t, norm_idx)->unsqueeze(0),
+                    gather_rows(shift_t, norm_idx)->unsqueeze(0));
+            }
+            return {fallback_res, fallback_mod};
+        };
+
+        auto cur_mod = get_layer_mod(0);
+        auto shift_msa0 = cur_mod->narrow({{1, 0, hidden_size_}});
+        auto scale_msa0 = cur_mod->narrow({{1, hidden_size_, hidden_size_}});
         auto x_mod = infinicore::ss5_nt::rmsnorm_indexed_adaln(
             hidden_states, transformer_blocks_[0]->norm1()->weight(), adaln_indices,
             scale_msa0, shift_msa0, static_cast<float>(transformer_blocks_[0]->norm1()->eps()));
 
         if (x_mod) {
+            if (!temb_act) {
+                temb_act = cast_to(infinicore::op::silu(temb), dtype_);
+            }
             auto out_mod_table = norm_out_->compute_modulation(temb_act);
             auto out_shift_t = out_mod_table->narrow({{1, 0, hidden_size_}});
             auto out_scale_t = out_mod_table->narrow({{1, hidden_size_, hidden_size_}});
 
-            bool ok = true;
             for (size_t i = 0; i < num_layers; ++i) {
                 const auto &blk = transformer_blocks_[i];
-                const auto &mod = layer_modulations[i];
-                auto gate_msa_t = mod->narrow({{1, 2 * hidden_size_, hidden_size_}});
-                auto shift_mlp_t = mod->narrow({{1, 3 * hidden_size_, hidden_size_}});
-                auto scale_mlp_t = mod->narrow({{1, 4 * hidden_size_, hidden_size_}});
-                auto gate_mlp_t = mod->narrow({{1, 5 * hidden_size_, hidden_size_}});
+                auto gate_msa_t = cur_mod->narrow({{1, 2 * hidden_size_, hidden_size_}});
+                auto shift_mlp_t = cur_mod->narrow({{1, 3 * hidden_size_, hidden_size_}});
+                auto scale_mlp_t = cur_mod->narrow({{1, 4 * hidden_size_, hidden_size_}});
+                auto gate_mlp_t = cur_mod->narrow({{1, 5 * hidden_size_, hidden_size_}});
 
                 auto attn_out = blk->attn()->forward(
                     x_mod, rope_, rope_positions, input.rotary_cos_sin_cache);
-                auto [after_attn, mlp_in] = infinicore::ss5_nt::gated_residual_rmsnorm_indexed_adaln(
+                auto [after_attn, mlp_in] = fused_or_fallback_transition(
                     hidden_states, attn_out, gate_msa_t, adaln_indices,
-                    blk->norm2()->weight(), scale_mlp_t, shift_mlp_t, adaln_indices,
-                    static_cast<float>(blk->norm2()->eps()));
-                if (!after_attn || !mlp_in) {
-                    ok = false;
-                    break;
-                }
+                    blk->norm2(), scale_mlp_t, shift_mlp_t, adaln_indices);
                 auto mlp_out = blk->ff()->forward(mlp_in);
 
                 if (i + 1 < num_layers) {
                     const auto &next_blk = transformer_blocks_[i + 1];
-                    const auto &next_mod = layer_modulations[i + 1];
+                    auto next_mod = get_layer_mod(i + 1);
                     auto next_shift_msa = next_mod->narrow({{1, 0, hidden_size_}});
                     auto next_scale_msa = next_mod->narrow({{1, hidden_size_, hidden_size_}});
-                    auto [next_hidden, next_x_mod] =
-                        infinicore::ss5_nt::gated_residual_rmsnorm_indexed_adaln(
-                            after_attn, mlp_out, gate_mlp_t, adaln_indices,
-                            next_blk->norm1()->weight(), next_scale_msa, next_shift_msa,
-                            adaln_indices, static_cast<float>(next_blk->norm1()->eps()));
-                    if (!next_hidden || !next_x_mod) {
-                        ok = false;
-                        break;
-                    }
+                    auto [next_hidden, next_x_mod] = fused_or_fallback_transition(
+                        after_attn, mlp_out, gate_mlp_t, adaln_indices,
+                        next_blk->norm1(), next_scale_msa, next_shift_msa, adaln_indices);
                     hidden_states = next_hidden;
                     x_mod = next_x_mod;
+                    cur_mod = next_mod;
                 } else {
-                    auto [final_hidden, final_norm] =
-                        infinicore::ss5_nt::gated_residual_rmsnorm_indexed_adaln(
-                            after_attn, mlp_out, gate_mlp_t, adaln_indices,
-                            norm_out_->norm()->weight(), out_scale_t, out_shift_t,
-                            timestep_indices, static_cast<float>(norm_out_->norm()->eps()));
-                    if (!final_hidden || !final_norm) {
-                        ok = false;
-                        break;
-                    }
+                    auto [final_hidden, final_norm] = fused_or_fallback_transition(
+                        after_attn, mlp_out, gate_mlp_t, adaln_indices,
+                        norm_out_->norm(), out_scale_t, out_shift_t, timestep_indices);
                     hidden_states = final_hidden;
                     normalized = final_norm;
                     fused_chain_done = true;
                 }
-            }
-            if (!ok) {
-                throw std::runtime_error(
-                    "MiniMaxH3Transformer: fused block chain failed unexpectedly mid-pass");
             }
         }
     }

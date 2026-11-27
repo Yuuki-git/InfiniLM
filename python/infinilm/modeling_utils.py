@@ -246,7 +246,15 @@ def load_model_state_dict_by_file(
         else ()
     )
 
-    filter_keys_early = (is_pipeline_parallel or load_only_model_keys) and remapper is None
+    baseline_off = (
+        os.environ.get("SS5_NT_ATTN") == "0" and os.environ.get("SS5_NT_ADALN") == "0"
+    )
+    fast_load_raw = os.environ.get("SS5_FAST_LOAD")
+    fast_load = (not baseline_off) if fast_load_raw is None else (fast_load_raw == "1")
+
+    filter_keys_early = (
+        fast_load and (is_pipeline_parallel or load_only_model_keys) and remapper is None
+    )
     early_key_set = (
         (model_key_set | {"model.embed_tokens.weight"})
         if filter_keys_early
@@ -287,44 +295,53 @@ def load_model_state_dict_by_file(
                 params = remapper(params, config=model.hf_config)
             return params
 
-        with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
-            next_future = prefetch_pool.submit(_read_shard, file_list[0])
-            for idx, file_path in enumerate(tqdm(file_list, desc="Processing files")):
-                tqdm.write(f"Processing: {os.path.basename(file_path)}")
-                model_param = next_future.result()
-                if idx + 1 < len(file_list):
-                    next_future = prefetch_pool.submit(_read_shard, file_list[idx + 1])
+        def _process_shard(file_path: str, model_param: Dict[str, torch.Tensor]) -> None:
+            nonlocal embed_tokens_torch_unscaled
+            # --------------------------------------------------------- #
+            #         Scale embed_tokens on torch side before converting
+            # --------------------------------------------------------- #
+            if "model.embed_tokens.weight" in model_param:
+                embed_tokens_torch_unscaled = model_param["model.embed_tokens.weight"]
+                if scale_emb != 1.0:
+                    model_param["model.embed_tokens.weight"] = (
+                        embed_tokens_torch_unscaled * float(scale_emb)
+                    )
 
-                # --------------------------------------------------------- #
-                #         Scale embed_tokens on torch side before converting
-                # --------------------------------------------------------- #
-                if "model.embed_tokens.weight" in model_param:
-                    embed_tokens_torch_unscaled = model_param["model.embed_tokens.weight"]
-                    if scale_emb != 1.0:
-                        model_param["model.embed_tokens.weight"] = (
-                            embed_tokens_torch_unscaled * float(scale_emb)
-                        )
-
-                if is_pipeline_parallel or load_only_model_keys:
-                    model_param = {
-                        key: tensor
-                        for key, tensor in model_param.items()
-                        if key in model_key_set
-                    }
-
-                already_loaded_keys.extend(model_param.keys())
-
-                # --------------------------------------------------------- #
-                #         model_param_infini references torch.Tensor
-                # --------------------------------------------------------- #
-                model_param_infini = {
-                    key: infinicore.from_torch(tensor)
+            if is_pipeline_parallel or load_only_model_keys:
+                model_param = {
+                    key: tensor
                     for key, tensor in model_param.items()
+                    if key in model_key_set
                 }
-                model.load_state_dict(model_param_infini, strict=False)
-                infinicore.sync_device()
-                del model_param_infini
-                del model_param
+
+            already_loaded_keys.extend(model_param.keys())
+
+            # --------------------------------------------------------- #
+            #         model_param_infini references torch.Tensor
+            # --------------------------------------------------------- #
+            model_param_infini = {
+                key: infinicore.from_torch(tensor)
+                for key, tensor in model_param.items()
+            }
+            model.load_state_dict(model_param_infini, strict=False)
+            infinicore.sync_device()
+            del model_param_infini
+            del model_param
+
+        if fast_load:
+            with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+                next_future = prefetch_pool.submit(_read_shard, file_list[0])
+                for idx, file_path in enumerate(tqdm(file_list, desc="Processing files")):
+                    tqdm.write(f"Processing: {os.path.basename(file_path)}")
+                    model_param = next_future.result()
+                    if idx + 1 < len(file_list):
+                        next_future = prefetch_pool.submit(_read_shard, file_list[idx + 1])
+                    _process_shard(file_path, model_param)
+        else:
+            for file_path in tqdm(file_list, desc="Processing files"):
+                tqdm.write(f"Processing: {os.path.basename(file_path)}")
+                _process_shard(file_path, _read_shard(file_path))
+                gc.collect()
         gc.collect()
         if not (
             "lm_head.weight" in model_keys

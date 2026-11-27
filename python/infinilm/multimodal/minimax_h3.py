@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import os
 from dataclasses import dataclass, fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,17 @@ _DEVICE_TYPE_MAP = {
 
 def _runtime_device_type(device: str) -> str:
     return _DEVICE_TYPE_MAP.get(device.lower(), device.lower())
+
+
+def _ss5_baseline_off() -> bool:
+    return os.environ.get("SS5_NT_ATTN") == "0" and os.environ.get("SS5_NT_ADALN") == "0"
+
+
+def _ss5_env_enabled(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw == "1"
 
 
 @dataclass(frozen=True)
@@ -190,19 +202,21 @@ class MiniMaxH3ConditionEncoder(Qwen3VLForConditionalGeneration):
         self.runtime_device = infinicore.device(_runtime_device_type(device), device_id)
         self.torch_device = torch.device("cuda", device_id)
         self._dtype = dtype
+        hf_overrides: dict[str, Any] = {
+            "condition_encoder_mode": True,
+            "condition_encoder_num_hidden_layers": self.num_hidden_layers,
+            "condition_encoder_skip_final_norm": True,
+            "load_only_model_keys": True,
+            "skip_sampling": True,
+        }
+        if _ss5_env_enabled("SS5_QWEN_ROPE_CAP", not _ss5_baseline_off()):
+            hf_overrides["condition_encoder_max_position_embeddings"] = int(max_cache_len)
         self.engine = InferEngine(
             str(self.text_encoder_path),
             device=self.runtime_device,
             distributed_config=distributed_config,
             cache_config=StaticKVCacheConfig(1, max_cache_len),
-            hf_config_overrides={
-                "condition_encoder_mode": True,
-                "condition_encoder_num_hidden_layers": self.num_hidden_layers,
-                "condition_encoder_skip_final_norm": True,
-                "condition_encoder_max_position_embeddings": int(max_cache_len),
-                "load_only_model_keys": True,
-                "skip_sampling": True,
-            },
+            hf_config_overrides=hf_overrides,
         )
         if load_weights:
             load_model_state_dict_by_file(
@@ -492,13 +506,23 @@ class MiniMaxH3TransformerRunner:
     def _get_rotary_cache(
         self, position_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        version = getattr(position_ids, "_version", -1)
-        if (
-            self._rotary_cache_pos_ref is position_ids
-            and self._rotary_cache_pos_version == version
-            and self._rotary_cache_val is not None
-        ):
-            return self._rotary_cache_val
+        # Default to safe per-step computation so torch.inference_mode() tensors
+        # (which do not track _version) never fail or serve stale caches.
+        use_cache = _ss5_env_enabled("SS5_H3_ROPE_CACHE", False) and not _ss5_baseline_off()
+        if use_cache:
+            is_inf = bool(getattr(position_ids, "is_inference", lambda: False)())
+            version: int | None = None
+            if not is_inf:
+                try:
+                    version = int(position_ids._version)
+                except RuntimeError:
+                    is_inf = True
+            if (
+                self._rotary_cache_pos_ref is position_ids
+                and self._rotary_cache_val is not None
+                and (is_inf or self._rotary_cache_pos_version == version)
+            ):
+                return self._rotary_cache_val
         rotary_cache = minimax_h3_rotary_cache(
             position_ids,
             rope_freq_dim=self.rope_freq_dim,
@@ -510,9 +534,10 @@ class MiniMaxH3TransformerRunner:
             dtype=torch.int64,
             device=position_ids.device,
         )
-        self._rotary_cache_pos_ref = position_ids
-        self._rotary_cache_pos_version = version
-        self._rotary_cache_val = (rotary_cache, arange_pos)
+        if use_cache:
+            self._rotary_cache_pos_ref = position_ids
+            self._rotary_cache_pos_version = -1 if version is None else version
+            self._rotary_cache_val = (rotary_cache, arange_pos)
         return rotary_cache, arange_pos
 
     def __call__(
