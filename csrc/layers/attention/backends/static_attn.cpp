@@ -31,7 +31,8 @@ infinicore::Tensor StaticAttentionImpl::forward(const AttentionLayer &layer,
 
     auto k_scale = layer.get_k_scale();
     auto v_scale = layer.get_v_scale();
-    if (infinilm::quantization::KVQuantAlgo::NONE != this->kv_quant_scheme_) {
+    const bool has_kv_cache = static_cast<bool>(kv_cache);
+    if (has_kv_cache && infinilm::quantization::KVQuantAlgo::NONE != this->kv_quant_scheme_) {
         infinilm::KVQuantUtils::quantize(
             k_reshaped, v_reshaped,
             this->kv_quant_scheme_,
@@ -52,10 +53,12 @@ infinicore::Tensor StaticAttentionImpl::forward(const AttentionLayer &layer,
     auto past_sequence_lengths = attn_metadata.past_sequence_lengths;
     auto total_sequence_lengths = attn_metadata.total_sequence_lengths;
 
-    // update static kv cache
-    // k_total:  [bs, n_kv_head, max_seq_len, head_dim]
-    // v_total : [bs, n_kv_head, max_seq_len, head_dim]
-    auto [k_total, v_total] = do_kv_cache_update(layer, k_permuted, v_permuted, kv_cache, past_sequence_lengths.value());
+    // Update static KV cache only when allocated (stateless condition-encoder prefill skips it).
+    infinicore::Tensor k_total;
+    infinicore::Tensor v_total;
+    if (has_kv_cache) {
+        std::tie(k_total, v_total) = do_kv_cache_update(layer, k_permuted, v_permuted, kv_cache, past_sequence_lengths.value());
+    }
 
     infinicore::Tensor attn_output;
     if (false) {
@@ -65,7 +68,9 @@ infinicore::Tensor StaticAttentionImpl::forward(const AttentionLayer &layer,
                           ->contiguous()
                           ->view({batch_size, seq_len, num_heads_ * value_head_dim}); // [bs, seq_len, n_q_head * value_head_dim]
     } else {
-        size_t total_seq_len = reinterpret_cast<int32_t *>(total_sequence_lengths.value()->to(infinicore::Device::cpu())->data())[0];
+        const size_t total_seq_len = has_kv_cache
+            ? static_cast<size_t>(reinterpret_cast<int32_t *>(total_sequence_lengths.value()->to(infinicore::Device::cpu())->data())[0])
+            : seq_len;
 
         // Prefill fast & FP32-accurate path via NineToothed Causal FlashAttention.
         // Eliminates BF16 score-matrix truncation and BF16 causalSoftmaxKernel drift
@@ -83,17 +88,21 @@ infinicore::Tensor StaticAttentionImpl::forward(const AttentionLayer &layer,
             }
         }
 
-        if (infinilm::quantization::KVQuantAlgo::NONE != this->kv_quant_scheme_) {
-            infinilm::KVQuantUtils::dequantize(
-                k_total, v_total,
-                this->kv_quant_scheme_,
-                k_scale,
-                v_scale,
-                q_reshaped);
+        if (has_kv_cache) {
+            if (infinilm::quantization::KVQuantAlgo::NONE != this->kv_quant_scheme_) {
+                infinilm::KVQuantUtils::dequantize(
+                    k_total, v_total,
+                    this->kv_quant_scheme_,
+                    k_scale,
+                    v_scale,
+                    q_reshaped);
+            }
+            k_total = k_total->narrow({{2, 0, total_seq_len}}); // [bs, n_kv_head, total_seq_len, head_dim]
+            v_total = v_total->narrow({{2, 0, total_seq_len}}); // [bs, n_kv_head, total_seq_len, head_dim]
+        } else {
+            k_total = k_permuted->contiguous();
+            v_total = v_permuted->contiguous();
         }
-
-        k_total = k_total->narrow({{2, 0, total_seq_len}}); // [bs, n_kv_head, total_seq_len, head_dim]
-        v_total = v_total->narrow({{2, 0, total_seq_len}}); // [bs, n_kv_head, total_seq_len, head_dim]
 
         //  Compute attention
         size_t ngroup = num_heads_ / num_kv_heads_;

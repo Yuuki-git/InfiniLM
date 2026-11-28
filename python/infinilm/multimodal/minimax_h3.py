@@ -211,11 +211,12 @@ class MiniMaxH3ConditionEncoder(Qwen3VLForConditionalGeneration):
         }
         if _ss5_env_enabled("SS5_QWEN_ROPE_CAP", not _ss5_baseline_off()):
             hf_overrides["condition_encoder_max_position_embeddings"] = int(max_cache_len)
+        use_no_kvcache = _ss5_env_enabled("SS5_QWEN_NO_KVCACHE", not _ss5_baseline_off())
         self.engine = InferEngine(
             str(self.text_encoder_path),
             device=self.runtime_device,
             distributed_config=distributed_config,
-            cache_config=StaticKVCacheConfig(1, max_cache_len),
+            cache_config=None if use_no_kvcache else StaticKVCacheConfig(1, max_cache_len),
             hf_config_overrides=hf_overrides,
         )
         if load_weights:
@@ -457,9 +458,6 @@ class MiniMaxH3TransformerRunner:
         )
         self.rope_freq_dim = int(self.engine.hf_config.get("rope_freq_dim", 16))
         self.rope_theta = float(self.engine.hf_config.get("rope_theta", 10000.0))
-        self._rotary_cache_pos_ref: torch.Tensor | None = None
-        self._rotary_cache_pos_version: int = -1
-        self._rotary_cache_val: tuple[torch.Tensor, torch.Tensor] | None = None
         if load_weights:
             load_model_state_dict_by_file(
                 self.engine,
@@ -506,23 +504,8 @@ class MiniMaxH3TransformerRunner:
     def _get_rotary_cache(
         self, position_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Default to safe per-step computation so torch.inference_mode() tensors
-        # (which do not track _version) never fail or serve stale caches.
-        use_cache = _ss5_env_enabled("SS5_H3_ROPE_CACHE", False) and not _ss5_baseline_off()
-        if use_cache:
-            is_inf = bool(getattr(position_ids, "is_inference", lambda: False)())
-            version: int | None = None
-            if not is_inf:
-                try:
-                    version = int(position_ids._version)
-                except RuntimeError:
-                    is_inf = True
-            if (
-                self._rotary_cache_pos_ref is position_ids
-                and self._rotary_cache_val is not None
-                and (is_inf or self._rotary_cache_pos_version == version)
-            ):
-                return self._rotary_cache_val
+        # Always compute fresh rotary tables per step: immune to torch.inference_mode()
+        # _version errors and in-place mutation of inference tensors (cost <0.1 ms/step).
         rotary_cache = minimax_h3_rotary_cache(
             position_ids,
             rope_freq_dim=self.rope_freq_dim,
@@ -534,10 +517,6 @@ class MiniMaxH3TransformerRunner:
             dtype=torch.int64,
             device=position_ids.device,
         )
-        if use_cache:
-            self._rotary_cache_pos_ref = position_ids
-            self._rotary_cache_pos_version = -1 if version is None else version
-            self._rotary_cache_val = (rotary_cache, arange_pos)
         return rotary_cache, arange_pos
 
     def __call__(

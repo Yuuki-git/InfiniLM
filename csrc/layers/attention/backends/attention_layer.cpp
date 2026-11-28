@@ -30,7 +30,10 @@ infinicore::Tensor AttentionLayer::forward(infinicore::Tensor &query,
                                            infinicore::Tensor &value) const {
     auto &forward_context = infinilm::global_state::get_forward_context();
     auto &attn_metadata = forward_context.attn_metadata;
-    auto &kv_cache = forward_context.kv_cache_vec[layer_idx_];
+    infinicore::Tensor empty_kv_cache;
+    auto &kv_cache = layer_idx_ < forward_context.kv_cache_vec.size()
+                         ? forward_context.kv_cache_vec[layer_idx_]
+                         : empty_kv_cache;
 
     return std::visit(
         [&](auto &impl_ptr) -> infinicore::Tensor {

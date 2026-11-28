@@ -113,6 +113,7 @@ public:
 
     infinicore::Tensor forward(const infinicore::Tensor &temb) const;
     infinicore::Tensor forward_local(const infinicore::Tensor &activated_temb) const;
+    void forward_local_into(infinicore::Tensor dst, const infinicore::Tensor &activated_temb) const;
     size_t tp_size() const { return tp_size_; }
     infinicclComm_t communicator() const { return communicator_; }
 

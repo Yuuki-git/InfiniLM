@@ -356,6 +356,22 @@ MiniMaxH3AdaLNProjection::forward_local(const infinicore::Tensor &activated_temb
     return linear_forward(linear_, activated_temb);
 }
 
+void MiniMaxH3AdaLNProjection::forward_local_into(
+    infinicore::Tensor dst, const infinicore::Tensor &activated_temb) const {
+    auto w = linear_->weight();
+    if (w && w->ndim() == 2 && w->size(1) == activated_temb->size(1)
+        && w->size(0) == dst->size(1) && dst->is_contiguous()) {
+        std::optional<infinicore::Tensor> bias_opt = std::nullopt;
+        if (linear_->has_bias()) {
+            bias_opt = linear_->bias();
+        }
+        auto in_copy = activated_temb;
+        infinicore::op::linear_(dst, in_copy, w, bias_opt, linear_->alpha());
+        return;
+    }
+    dst->copy_from(forward_local(activated_temb));
+}
+
 infinicore::Tensor
 MiniMaxH3AdaLNProjection::forward(const infinicore::Tensor &temb) const {
     auto activated = infinicore::op::silu(temb);
@@ -650,12 +666,12 @@ InfinilmModel::Output MiniMaxH3Transformer::forward(const Input &input) const {
 
     auto hidden_states = infinicore::Tensor::zeros(
         {1, sequence_length, hidden_size_}, dtype_, text_embeds->device());
-    hidden_states = infinicore::op::index_copy(
-        hidden_states, 1, input.text_indices.value(), text_embeds);
-    hidden_states = infinicore::op::index_copy(
-        hidden_states, 1, input.video_indices.value(), video_embeds);
-    hidden_states = infinicore::op::index_copy(
-        hidden_states, 1, input.audio_indices.value(), audio_embeds);
+    infinicore::op::index_copy_(
+        hidden_states, hidden_states, 1, input.text_indices.value(), text_embeds);
+    infinicore::op::index_copy_(
+        hidden_states, hidden_states, 1, input.video_indices.value(), video_embeds);
+    infinicore::op::index_copy_(
+        hidden_states, hidden_states, 1, input.audio_indices.value(), audio_embeds);
 
     auto temb = time_embedder_->forward(input.timestep.value());
     auto timestep_indices = input.timestep_indices.value();
@@ -682,8 +698,8 @@ InfinilmModel::Output MiniMaxH3Transformer::forward(const Input &input) const {
         auto packed_local = infinicore::Tensor::empty(
             {num_layers * temb_rows, local_width}, dtype_, hidden_states->device());
         for (size_t i = 0; i < num_layers; ++i) {
-            auto local = transformer_blocks_[i]->adaln_proj()->forward_local(temb_act);
-            packed_local->narrow({{0, i * temb_rows, temb_rows}})->copy_from(local);
+            transformer_blocks_[i]->adaln_proj()->forward_local_into(
+                packed_local->narrow({{0, i * temb_rows, temb_rows}}), temb_act);
         }
 
         infinicore::Tensor packed_full;
