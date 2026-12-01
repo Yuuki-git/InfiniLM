@@ -34,8 +34,12 @@ namespace infinilm::models::minimax_h3 {
 namespace {
 
 constexpr size_t H3_MODALITY_COUNT = 3;
-constexpr size_t H3_STANDARD_TOKENS = 27570;
-constexpr size_t H3_FIRST_CHUNK_TOKENS = 13784;
+constexpr size_t H3_MIN_OVERLAP_TOKENS = 2048;
+constexpr size_t H3_CHUNK_ROW_ALIGNMENT = 8;
+
+constexpr size_t h3_first_chunk(size_t tokens) {
+    return (tokens / 2) & ~(H3_CHUNK_ROW_ALIGNMENT - 1);
+}
 
 // The owning rank thread enqueues every collective in the same order.
 // All producers and consumers stay on the engine's compute stream.
@@ -113,6 +117,18 @@ bool h3_env_enabled(const char *name, bool default_value) {
         return default_value;
     }
     return std::strcmp(v, "1") == 0;
+}
+
+bool h3_master_enabled() {
+    return h3_env_enabled("SS5_NT_ATTN", true) || h3_env_enabled("SS5_NT_ADALN", true);
+}
+
+bool h3_pretranspose_enabled() {
+    return h3_master_enabled() && h3_env_enabled("SS5_H3_PRETRANSPOSE", true);
+}
+
+bool h3_overlap_enabled() {
+    return h3_pretranspose_enabled() && h3_env_enabled("SS5_H3_OVERLAP", true);
 }
 
 bool h3_batch_adaln_enabled() {
@@ -518,7 +534,7 @@ MiniMaxH3TransformerBlock::MiniMaxH3TransformerBlock(
     INFINICORE_NN_MODULE_INIT(ff, hidden_size, ffn_hidden_size, dtype, device);
     INFINICORE_NN_MODULE_INIT(adaln_proj, time_embed_dim,
                               H3_MODALITY_COUNT * 6 * hidden_size, dtype, device);
-    if (h3_env_enabled("SS5_H3_PRETRANSPOSE", false)
+    if (h3_pretranspose_enabled()
         && device.getType() == infinicore::Device::Type::HYGON
         && dtype == infinicore::DataType::BF16) {
         attn_->enable_projection_pretranspose();
@@ -900,20 +916,19 @@ InfinilmModel::Output MiniMaxH3Transformer::forward(const Input &input) const {
             const auto &first_attention = transformer_blocks_[0]->attn();
             const auto device = hidden_states->device();
             // Other layouts and TP sizes keep the existing whole-sequence path.
-            const bool use_overlap = h3_env_enabled("SS5_H3_OVERLAP", false)
-                && h3_env_enabled("SS5_H3_PRETRANSPOSE", false)
+            const bool use_overlap = h3_overlap_enabled()
                 && device.getType() == infinicore::Device::Type::HYGON
                 && dtype_ == infinicore::DataType::BF16 && rank.tp_size == 8 && rank.pp_size == 1
-                && rank.comm && sequence_length == H3_STANDARD_TOKENS && hidden_size_ == 5376
+                && rank.comm && sequence_length >= H3_MIN_OVERLAP_TOKENS && hidden_size_ == 5376
                 && first_attention->head_dim_ == 128 && !layer_modulations.empty()
                 && has_rotary_cache && rope_positions->ndim() == 1
                 && !infinicore::context::isGraphRecording();
 
             if (use_overlap) {
                 H3ChunkReduction reduction(rank.comm);
-                const std::array<size_t, 2> offsets{0, H3_FIRST_CHUNK_TOKENS};
-                const std::array<size_t, 2> lengths{H3_FIRST_CHUNK_TOKENS,
-                                                     H3_STANDARD_TOKENS - H3_FIRST_CHUNK_TOKENS};
+                const auto first_chunk = h3_first_chunk(sequence_length);
+                const std::array<size_t, 2> offsets{0, first_chunk};
+                const std::array<size_t, 2> lengths{first_chunk, sequence_length - first_chunk};
                 auto chunk = [&](const infinicore::Tensor &tensor, size_t axis, size_t part) {
                     return tensor->narrow({{axis, offsets[part], lengths[part]}});
                 };
