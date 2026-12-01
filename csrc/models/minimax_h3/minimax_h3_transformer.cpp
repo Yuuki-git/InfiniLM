@@ -59,7 +59,7 @@ public:
     H3ChunkReduction &operator=(const H3ChunkReduction &) = delete;
     ~H3ChunkReduction() { release(); }
 
-    void submit(const infinicore::Tensor &part, size_t slot) const {
+    void submit(infinicore::Tensor part, size_t slot) const {
         if (!part->is_contiguous() || part->dtype() != infinicore::DataType::BF16) {
             throw std::runtime_error("H3 chunk all-reduce expects a contiguous BF16 projection");
         }
