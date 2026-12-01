@@ -12,6 +12,7 @@
 
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -32,10 +33,20 @@ public:
         const std::optional<infinicore::Tensor> &position_ids = std::nullopt,
         const std::optional<infinicore::Tensor> &rotary_cos_sin_cache = std::nullopt) const;
 
+    void enable_projection_pretranspose();
     void process_weights_after_loading() override;
     void reset_runtime_state() const override;
 
 private:
+    friend class MiniMaxH3Transformer;
+    using Qkv = std::tuple<infinicore::Tensor, infinicore::Tensor, infinicore::Tensor>;
+    Qkv project_qkv(const infinicore::Tensor &hidden_states,
+                    const std::shared_ptr<infinicore::nn::RoPE> &rope,
+                    const std::optional<infinicore::Tensor> &position_ids,
+                    const std::optional<infinicore::Tensor> &rotary_cos_sin_cache,
+                    const infinicore::Tensor &projection_buffer = {}) const;
+    infinicore::Tensor attend(const Qkv &qkv) const;
+
     size_t num_heads_;
     size_t head_dim_;
     size_t inner_dim_;
@@ -56,10 +67,14 @@ public:
 
     infinicore::Tensor forward(const infinicore::Tensor &hidden_states) const;
 
+    void enable_projection_pretranspose();
     void process_weights_after_loading() override;
     void reset_runtime_state() const override;
 
 private:
+    friend class MiniMaxH3Transformer;
+    infinicore::Tensor activate(const infinicore::Tensor &hidden_states) const;
+
     std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;
     INFINICORE_NN_MODULE(infinilm::layers::linear::RowParallelLinear, down_proj);
 };

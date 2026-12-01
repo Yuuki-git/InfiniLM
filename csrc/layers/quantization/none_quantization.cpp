@@ -8,6 +8,13 @@ namespace infinilm::quantization {
 
 NoneQuantization::NoneQuantization() : NoneQuantization(nlohmann::json()) {}
 
+infinicore::Tensor NoneQuantization::packed_weight(const infinicore::Tensor &weight) const {
+    if (logical_transposed_weight_) {
+        return weight->permute({1, 0});
+    }
+    return weight_prepacked_ ? weight : infinicore::Tensor{};
+}
+
 std::vector<ParamDescriptor> NoneQuantization::get_param_layout(
     size_t in_features, size_t out_features,
     int split_dim, int tp_rank, int tp_size,
@@ -37,10 +44,8 @@ infinicore::Tensor NoneQuantization::forward(
         bias_opt = params.at("bias");
     }
 
-    // Ascend path: weight was pre-packed to [IC, OC] in process_weights_after_loading.
-    // Use linear_packed to skip the runtime permute({1,0}).
-    if (weight_prepacked_) {
-        return infinicore::op::linear_packed(input_contiguous, weight, bias_opt, alpha);
+    if (auto packed = packed_weight(weight)) {
+        return infinicore::op::linear_packed(input_contiguous, packed, bias_opt, alpha);
     }
     return infinicore::op::linear(input_contiguous->contiguous(), weight->contiguous(), bias_opt, alpha);
 }
@@ -65,9 +70,9 @@ infinicore::Tensor NoneQuantization::forward_allreduce(
         bias_opt = params.at("bias");
     }
 
-    if (weight_prepacked_) {
+    if (auto packed = packed_weight(weight)) {
         return infinicore::op::linear_allreduce_packed(
-            input_contiguous, weight, bias_opt, communicator);
+            input_contiguous, packed, bias_opt, communicator);
     }
     return infinicore::op::linear_allreduce(
         input_contiguous, weight->contiguous(), bias_opt, communicator);

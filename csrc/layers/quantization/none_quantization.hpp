@@ -47,7 +47,11 @@ public:
         const infinicore::Device &device,
         int split_dim = -1) const override;
 
+    void use_logical_transposed_weight() { logical_transposed_weight_ = true; }
+
 private:
+    infinicore::Tensor packed_weight(const infinicore::Tensor &weight) const;
+    bool logical_transposed_weight_ = false;
     mutable bool weight_prepacked_ = false; // true when weight was pre-packed for Ascend
 };
 

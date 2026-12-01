@@ -3,11 +3,13 @@
 #include "../../global_state/global_state.hpp"
 #include "../models_registry.hpp"
 
+#include <infinicore/context/context.hpp>
 #include <infinicore/ops/add.hpp>
 #include <infinicore/ops/cast.hpp>
 #include <infinicore/ops/distributed/allgather.hpp>
 #include <infinicore/ops/embedding.hpp>
 #include <infinicore/ops/index_copy.hpp>
+#include <infinicore/ops/linear.hpp>
 #include <infinicore/ops/mha.hpp>
 #include <infinicore/ops/mrope.hpp>
 #include <infinicore/ops/mul.hpp>
@@ -17,6 +19,7 @@
 #include <infinicore/ops/timestep_embedding.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -31,6 +34,78 @@ namespace infinilm::models::minimax_h3 {
 namespace {
 
 constexpr size_t H3_MODALITY_COUNT = 3;
+constexpr size_t H3_STANDARD_TOKENS = 27570;
+constexpr size_t H3_FIRST_CHUNK_TOKENS = 13784;
+
+// The owning rank thread enqueues every collective in the same order.
+// All producers and consumers stay on the engine's compute stream.
+class H3ChunkReduction {
+public:
+    explicit H3ChunkReduction(infinicclComm_t communicator)
+        : communicator_(communicator), compute_(infinicore::context::getStream()) {
+        try {
+            check(infinirtStreamCreate(&communication_), "create communication stream");
+            for (auto &item : events_) {
+                check(infinirtEventCreateWithFlags(&item.ready, INFINIRT_EVENT_DISABLE_TIMING), "create producer event");
+                check(infinirtEventCreateWithFlags(&item.done, INFINIRT_EVENT_DISABLE_TIMING), "create reduction event");
+            }
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    H3ChunkReduction(const H3ChunkReduction &) = delete;
+    H3ChunkReduction &operator=(const H3ChunkReduction &) = delete;
+    ~H3ChunkReduction() { release(); }
+
+    void submit(const infinicore::Tensor &part, size_t slot) const {
+        if (!part->is_contiguous() || part->dtype() != infinicore::DataType::BF16) {
+            throw std::runtime_error("H3 chunk all-reduce expects a contiguous BF16 projection");
+        }
+        const auto &item = events_[slot];
+        check(infinirtEventRecord(item.ready, compute_), "record producer event");
+        check(infinirtStreamWaitEvent(communication_, item.ready), "wait on projection");
+        check(infinicclAllReduce(part->data(), part->data(), part->numel(), INFINI_DTYPE_BF16,
+                                 INFINICCL_SUM, communicator_, communication_), "submit chunk all-reduce");
+        check(infinirtEventRecord(item.done, communication_), "record reduction event");
+    }
+
+    void wait(size_t slot) const {
+        check(infinirtStreamWaitEvent(compute_, events_[slot].done), "wait on chunk all-reduce");
+    }
+
+private:
+    static void check(infiniStatus_t status, const char *operation) {
+        if (status != INFINI_STATUS_SUCCESS) {
+            throw std::runtime_error(std::string("H3 dual-stream pipeline could not ") + operation
+                                     + " (status " + std::to_string(status) + ")");
+        }
+    }
+
+    void release() noexcept {
+        if (communication_) {
+            infinirtStreamDestroy(communication_);
+        }
+        for (const auto &item : events_) {
+            if (item.ready) {
+                infinirtEventDestroy(item.ready);
+            }
+            if (item.done) {
+                infinirtEventDestroy(item.done);
+            }
+        }
+    }
+
+    struct Events {
+        infinirtEvent_t ready = nullptr;
+        infinirtEvent_t done = nullptr;
+    };
+    infinicclComm_t communicator_;
+    infinirtStream_t compute_;
+    infinirtStream_t communication_ = nullptr;
+    std::array<Events, 4> events_{};
+};
 
 bool h3_env_enabled(const char *name, bool default_value) {
     const char *v = std::getenv(name);
@@ -150,11 +225,12 @@ MiniMaxH3Attention::MiniMaxH3Attention(size_t hidden_size, size_t num_heads,
         rank_info.tp_rank, rank_info.tp_size, rank_info.comm);
 }
 
-infinicore::Tensor MiniMaxH3Attention::forward(
+MiniMaxH3Attention::Qkv MiniMaxH3Attention::project_qkv(
     const infinicore::Tensor &hidden_states,
     const std::shared_ptr<infinicore::nn::RoPE> &rope,
     const std::optional<infinicore::Tensor> &position_ids,
-    const std::optional<infinicore::Tensor> &rotary_cos_sin_cache) const {
+    const std::optional<infinicore::Tensor> &rotary_cos_sin_cache,
+    const infinicore::Tensor &projection_buffer) const {
     if (hidden_states->shape().size() != 3) {
         throw std::runtime_error(
             "MiniMaxH3Attention: hidden_states must be [batch, seq, hidden]");
@@ -162,8 +238,17 @@ infinicore::Tensor MiniMaxH3Attention::forward(
     const size_t batch_size = hidden_states->size(0);
     const size_t sequence_length = hidden_states->size(1);
 
-    auto hidden_states_mutable = hidden_states;
-    auto [query, key, value] = qkv_proj_->forward_split(hidden_states_mutable);
+    infinicore::Tensor query, key, value;
+    if (projection_buffer) {
+        auto packed = qkv_proj_->weight()->permute({1, 0});
+        infinicore::op::linear_packed_(projection_buffer, hidden_states, packed, std::nullopt);
+        query = projection_buffer->narrow({{2, 0, inner_dim_}});
+        key = projection_buffer->narrow({{2, inner_dim_, inner_dim_}});
+        value = projection_buffer->narrow({{2, 2 * inner_dim_, inner_dim_}});
+    } else {
+        auto hidden_states_mutable = hidden_states;
+        std::tie(query, key, value) = qkv_proj_->forward_split(hidden_states_mutable);
+    }
     query = query->view({batch_size * sequence_length, num_heads_, head_dim_});
     key = key->view({batch_size * sequence_length, num_heads_, head_dim_});
     value = value->view({batch_size, sequence_length, num_heads_, head_dim_});
@@ -236,9 +321,26 @@ infinicore::Tensor MiniMaxH3Attention::forward(
             key = key_squeezed->unsqueeze(0);
         }
     }
+    return {query, key, value};
+}
+
+infinicore::Tensor MiniMaxH3Attention::attend(const Qkv &qkv) const {
+    const auto &[query, key, value] = qkv;
     auto output = infinicore::op::mha(query, key, value, std::nullopt, scale_, false);
-    output = output->view({batch_size, sequence_length, inner_dim_});
-    return linear_forward(out_proj_, output);
+    return output->view({query->size(0), query->size(1), inner_dim_});
+}
+
+infinicore::Tensor MiniMaxH3Attention::forward(
+    const infinicore::Tensor &hidden_states,
+    const std::shared_ptr<infinicore::nn::RoPE> &rope,
+    const std::optional<infinicore::Tensor> &position_ids,
+    const std::optional<infinicore::Tensor> &rotary_cos_sin_cache) const {
+    return linear_forward(out_proj_, attend(project_qkv(hidden_states, rope, position_ids, rotary_cos_sin_cache)));
+}
+
+void MiniMaxH3Attention::enable_projection_pretranspose() {
+    qkv_proj_->enable_transposed_weight_storage();
+    out_proj_->enable_transposed_weight_storage();
 }
 
 void MiniMaxH3Attention::process_weights_after_loading() {
@@ -273,15 +375,23 @@ MiniMaxH3MLP::MiniMaxH3MLP(size_t hidden_size, size_t ffn_hidden_size,
         rank_info.tp_rank, rank_info.tp_size, rank_info.comm);
 }
 
-infinicore::Tensor
-MiniMaxH3MLP::forward(const infinicore::Tensor &hidden_states) const {
+infinicore::Tensor MiniMaxH3MLP::activate(const infinicore::Tensor &hidden_states) const {
     auto hidden_states_mutable = hidden_states;
     auto [up, gate] = gate_up_proj_->forward_split(hidden_states_mutable);
     auto activated = infinicore::ss5_nt::swiglu(up, gate);
     if (!activated) {
         activated = infinicore::op::swiglu(up, gate);
     }
-    return linear_forward(down_proj_, activated);
+    return activated;
+}
+
+infinicore::Tensor MiniMaxH3MLP::forward(const infinicore::Tensor &hidden_states) const {
+    return linear_forward(down_proj_, activate(hidden_states));
+}
+
+void MiniMaxH3MLP::enable_projection_pretranspose() {
+    gate_up_proj_->enable_transposed_weight_storage();
+    down_proj_->enable_transposed_weight_storage();
 }
 
 void MiniMaxH3MLP::process_weights_after_loading() {
@@ -408,6 +518,12 @@ MiniMaxH3TransformerBlock::MiniMaxH3TransformerBlock(
     INFINICORE_NN_MODULE_INIT(ff, hidden_size, ffn_hidden_size, dtype, device);
     INFINICORE_NN_MODULE_INIT(adaln_proj, time_embed_dim,
                               H3_MODALITY_COUNT * 6 * hidden_size, dtype, device);
+    if (h3_env_enabled("SS5_H3_PRETRANSPOSE", false)
+        && device.getType() == infinicore::Device::Type::HYGON
+        && dtype == infinicore::DataType::BF16) {
+        attn_->enable_projection_pretranspose();
+        ff_->enable_projection_pretranspose();
+    }
 }
 
 infinicore::Tensor MiniMaxH3TransformerBlock::forward(
@@ -780,7 +896,114 @@ InfinilmModel::Output MiniMaxH3Transformer::forward(const Input &input) const {
             auto out_shift_t = out_mod_table->narrow({{1, 0, hidden_size_}});
             auto out_scale_t = out_mod_table->narrow({{1, hidden_size_, hidden_size_}});
 
-            for (size_t i = 0; i < num_layers; ++i) {
+            const auto &rank = infinilm::global_state::get_tensor_model_parallel_rank_info();
+            const auto &first_attention = transformer_blocks_[0]->attn();
+            const auto device = hidden_states->device();
+            // Other layouts and TP sizes keep the existing whole-sequence path.
+            const bool use_overlap = h3_env_enabled("SS5_H3_OVERLAP", false)
+                && h3_env_enabled("SS5_H3_PRETRANSPOSE", false)
+                && device.getType() == infinicore::Device::Type::HYGON
+                && dtype_ == infinicore::DataType::BF16 && rank.tp_size == 8 && rank.pp_size == 1
+                && rank.comm && sequence_length == H3_STANDARD_TOKENS && hidden_size_ == 5376
+                && first_attention->head_dim_ == 128 && !layer_modulations.empty()
+                && has_rotary_cache && rope_positions->ndim() == 1
+                && !infinicore::context::isGraphRecording();
+
+            if (use_overlap) {
+                H3ChunkReduction reduction(rank.comm);
+                const std::array<size_t, 2> offsets{0, H3_FIRST_CHUNK_TOKENS};
+                const std::array<size_t, 2> lengths{H3_FIRST_CHUNK_TOKENS,
+                                                     H3_STANDARD_TOKENS - H3_FIRST_CHUNK_TOKENS};
+                auto chunk = [&](const infinicore::Tensor &tensor, size_t axis, size_t part) {
+                    return tensor->narrow({{axis, offsets[part], lengths[part]}});
+                };
+                std::array<infinicore::Tensor, 2> residuals{
+                    chunk(hidden_states, 1, 0), chunk(hidden_states, 1, 1)};
+                const std::array<infinicore::Tensor, 2> row_indices{
+                    chunk(adaln_indices, 0, 0), chunk(adaln_indices, 0, 1)};
+                const std::array<infinicore::Tensor, 2> positions{
+                    chunk(rope_positions, 0, 0), chunk(rope_positions, 0, 1)};
+                auto prepared = first_attention->project_qkv(x_mod, rope_, rope_positions, input.rotary_cos_sin_cache);
+                hidden_states.reset();
+                x_mod.reset();
+
+                for (size_t i = 0; i < num_layers; ++i) {
+                    const auto &block = transformer_blocks_[i];
+                    const auto &attention = block->attn();
+                    const auto &mlp = block->ff();
+                    auto attended = attention->attend(prepared);
+
+                    // Both projections are queued before the first consumer waits.
+                    std::array<infinicore::Tensor, 2> attention_parts;
+                    for (size_t part = 0; part < attention_parts.size(); ++part) {
+                        auto rows = chunk(attended, 1, part);
+                        const auto &local = static_cast<const infinilm::nn::BaseLinear &>(*attention->out_proj_);
+                        attention_parts[part] = local.forward(rows);
+                        reduction.submit(attention_parts[part], part);
+                    }
+
+                    auto gate_msa = cur_mod->narrow({{1, 2 * hidden_size_, hidden_size_}});
+                    auto shift_mlp = cur_mod->narrow({{1, 3 * hidden_size_, hidden_size_}});
+                    auto scale_mlp = cur_mod->narrow({{1, 4 * hidden_size_, hidden_size_}});
+                    auto gate_mlp = cur_mod->narrow({{1, 5 * hidden_size_, hidden_size_}});
+                    std::array<infinicore::Tensor, 2> mlp_parts;
+                    for (size_t part = 0; part < mlp_parts.size(); ++part) {
+                        reduction.wait(part);
+                        auto [after_attn, mlp_input] = fused_or_fallback_transition(
+                            residuals[part], attention_parts[part], gate_msa, row_indices[part],
+                            block->norm2(), scale_mlp, shift_mlp, row_indices[part]);
+                        residuals[part] = after_attn;
+                        auto activated = mlp->activate(mlp_input);
+                        const auto &local = static_cast<const infinilm::nn::BaseLinear &>(*mlp->down_proj_);
+                        mlp_parts[part] = local.forward(activated);
+                        reduction.submit(mlp_parts[part], part + attention_parts.size());
+                    }
+
+                    const bool last = i + 1 == num_layers;
+                    if (last) {
+                        normalized = infinicore::Tensor::empty({1, sequence_length, hidden_size_}, dtype_, device);
+                        for (size_t part = 0; part < mlp_parts.size(); ++part) {
+                            reduction.wait(part + attention_parts.size());
+                            auto [final_residual, norm_part] = fused_or_fallback_transition(
+                                residuals[part], mlp_parts[part], gate_mlp, row_indices[part],
+                                norm_out_->norm(), out_scale_t, out_shift_t, chunk(timestep_indices, 0, part));
+                            chunk(normalized, 1, part)->copy_from(norm_part);
+                        }
+                        break;
+                    }
+
+                    const auto &next = transformer_blocks_[i + 1];
+                    const auto &next_attention = next->attn();
+                    auto next_mod = get_layer_mod(i + 1);
+                    auto next_shift = next_mod->narrow({{1, 0, hidden_size_}});
+                    auto next_scale = next_mod->narrow({{1, hidden_size_, hidden_size_}});
+                    const auto width = next_attention->inner_dim_;
+                    const auto heads = next_attention->num_heads_;
+                    const auto head_dim = next_attention->head_dim_;
+                    auto combined = infinicore::Tensor::empty({1, sequence_length, 3 * width}, dtype_, device);
+                    auto query = infinicore::Tensor::empty({1, sequence_length, heads, head_dim}, dtype_, device);
+                    auto key = infinicore::Tensor::empty(query->shape(), dtype_, device);
+
+                    for (size_t part = 0; part < mlp_parts.size(); ++part) {
+                        reduction.wait(part + attention_parts.size());
+                        auto [next_residual, next_input] = fused_or_fallback_transition(
+                            residuals[part], mlp_parts[part], gate_mlp, row_indices[part],
+                            next->norm1(), next_scale, next_shift, row_indices[part]);
+                        residuals[part] = next_residual;
+                        auto [q, k, v] = next_attention->project_qkv(
+                            next_input, rope_, positions[part], input.rotary_cos_sin_cache, chunk(combined, 1, part));
+                        chunk(query, 1, part)->copy_from(q);
+                        chunk(key, 1, part)->copy_from(k);
+                    }
+
+                    auto value = combined->narrow({{2, 2 * width, width}})->view({1, sequence_length, heads, head_dim});
+                    prepared = {query, key, value};
+                    cur_mod = next_mod;
+                }
+                fused_chain_done = true;
+            }
+
+            for (size_t i = 0; !fused_chain_done && i < num_layers; ++i) {
                 const auto &blk = transformer_blocks_[i];
                 auto gate_msa_t = cur_mod->narrow({{1, 2 * hidden_size_, hidden_size_}});
                 auto shift_mlp_t = cur_mod->narrow({{1, 3 * hidden_size_, hidden_size_}});

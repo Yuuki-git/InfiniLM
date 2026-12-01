@@ -45,6 +45,7 @@ public:
     infinicore::Tensor get_param(const std::string &name) const;
 
     std::shared_ptr<infinilm::quantization::BaseQuantization> get_quantization() const { return quantization_; }
+    void enable_transposed_weight_storage();
     void process_weights_after_loading() override;
     void reset_runtime_state() const override;
 
@@ -67,6 +68,7 @@ protected:
     infinicore::DataType dtype_;
     int split_dim_ = -1;
     float alpha_ = 1.0f;
+    bool transpose_weight_after_loading_ = false;
     std::shared_ptr<infinilm::quantization::BaseQuantization> quantization_;
 };
 

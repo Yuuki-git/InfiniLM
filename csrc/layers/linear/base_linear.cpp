@@ -1,6 +1,7 @@
 #include "base_linear.hpp"
 #include "infinicore/ops.hpp"
 #include <spdlog/spdlog.h>
+#include <stdexcept>
 
 namespace infinilm::nn {
 
@@ -64,7 +65,24 @@ infinicore::Tensor BaseLinear::forward(infinicore::Tensor &input, infinicore::Te
     return output;
 }
 
+void BaseLinear::enable_transposed_weight_storage() {
+    if (!dynamic_cast<infinilm::quantization::NoneQuantization *>(quantization_.get())) {
+        throw std::invalid_argument("Transposed storage requires a dense weight");
+    }
+    transpose_weight_after_loading_ = true;
+}
+
 void BaseLinear::process_weights_after_loading() {
+    if (transpose_weight_after_loading_) {
+        auto &weight = static_cast<infinicore::Tensor &>(parameters_.at("weight"));
+        auto packed = weight->permute({1, 0})->contiguous();
+        // Keep the logical [out, in] shape and the parameter's sharding metadata.
+        // Fused projections refresh their named split views after this call.
+        weight = packed->permute({1, 0});
+        static_cast<infinilm::quantization::NoneQuantization &>(*quantization_)
+            .use_logical_transposed_weight();
+        return;
+    }
     infinilm::quantization::ParamsMap params;
     for (const auto &[name, param] : parameters_) {
         params[name] = static_cast<const infinicore::Tensor &>(param);
